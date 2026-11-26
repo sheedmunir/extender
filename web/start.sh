@@ -52,6 +52,7 @@ chmod +x "$WWW/cgi-bin/rename.cgi"
 chmod +x "$WWW/cgi-bin/current.cgi"
 chmod +x "$WWW/cgi-bin/hostname_mac.cgi"
 chmod +x "$WWW/cgi-bin/wpa.cgi"
+chmod +x "$WWW/cgi-bin/setup.cgi"
 
 # Stop only our own previous instance
 if [ -f "$PIDFILE" ] && kill -0 "$(cat "$PIDFILE")" 2>/dev/null; then

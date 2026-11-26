@@ -1,117 +1,147 @@
 # Extender for FiberHome HG6145D2
 
-Turn a locked-down FiberHome HG6145D2 ONT into a dual-band Wi-Fi extender: NAT, DHCP, and a phone-sized control page, using only what the firmware already ships.
+Turn a locked-down FiberHome ONT into a dual-band Wi-Fi extender, plus an ESP32
+UART bridge that breaks the router's boot and serves a terminal on a phone.
 
-No packages, no build step, no external assets. Shell is BusyBox `sh`.
+Everything runs on what the firmware already ships: BusyBox `sh`, `wl`,
+`wpa_supplicant`, `udhcpc`, `udhcpd`, `brctl`, `iptables`. No packages, no build
+step, no external assets.
 
-| Phone (390px) | Desktop (1280px) |
-|---|---|
-| ![Dashboard on a phone](/screenshots/dashboard-phone.png) | ![Dashboard on desktop](/screenshots/dashboard-desktop.png) |
+| Dashboard (desktop) | Dashboard (phone) | ESP32 console (phone) |
+|---|---|---|
+| ![Dashboard on desktop](screenshots/dashboard-desktop.png) | ![Dashboard on a phone](screenshots/dashboard-phone.png) | ![ESP32 console on a phone](screenshots/console-phone.png) |
 
-## What it does
+## Why this exists
 
-- Joins an upstream Wi-Fi as a client on `wl0` and gets an address with `udhcpc`.
-- Rebroadcasts on 2.4GHz (`wl0.1`) and 5GHz (`wl1`).
-- Bridges `wl0.1`, `wl1` and `lan0`–`lan3` into `br0`, serves DHCP with `udhcpd`, NATs with `iptables`.
-- Serves a web page for status, clients, uplink scan/connect, SSIDs, WPA2 password, hostname, MAC and AP on/off.
-- Keeps settings across a reboot in `/fhconf/mytools`.
+The HG6145D2 boots straight into the ISP firmware and does not hand out a shell.
+An ESP32 sitting on the UART holds the boot loader for 60 seconds, collects a
+prompt, and asks the router-side script for setup mode. From then on the router
+is a normal extender: it joins an upstream Wi-Fi and rebroadcasts it on 2.4 GHz
+and 5 GHz with its own NAT and DHCP.
 
-## How it works
-
-```text
-             Uplink Wi-Fi
-                  |
-        wl0 (client) | udhcpc
-                  |
+```
+        Uplink Wi-Fi
+             |
+       wl0 (client) | udhcpc
+             |
      FiberHome HG6145D2
    iptables NAT + br0 + udhcpd
-        /                    \
- wl0.1  "Ext"          wl1  "Ext5G"
- 2.4GHz, uplink ch     5GHz
+       /                   \
+ wl0.1 "Ext"          wl1 "Ext5G"
+ 2.4 GHz, uplink ch    5 GHz
+             ^
+             | UART 115200 8N1
+       ESP32 bridge
+       (breaks boot, web terminal)
 ```
 
-`wl0.1` is a virtual interface on the `wl0` radio, so it has to follow the uplink channel. `wl1` picks its own 5GHz channel from neighbouring signal levels.
+## Router side
 
-## Requirements
+`extender.sh` is one BusyBox-`sh` file. It sets up the radios, the bridge, DHCP
+and NAT, and keeps them correct afterwards.
 
-- FiberHome HG6145D2 (Broadcom, Linux 4.1.52 armv7l, BusyBox 1.30.1) with a root shell.
-- Or a similar Broadcom box with `wl`, `wpa_supplicant`, `wpa_cli`, `udhcpc`, `udhcpd`, `brctl`, `iptables`.
-- A writable `/fhconf`. It is the only persistent path on this firmware.
+- **Uplink management** — scan, connect, save credentials, list/delete saved
+  networks, retry with a bounded number of joins and DHCP rounds.
+- **Dual-band APs** — `wl0.1` on the uplink channel, `wl1` independently tuned by
+  `acs`. Country code is `AU`: channels 1–13 and the high-power table. (`US` hid
+  a channel-13 uplink completely.)
+- **Setup mode** (`-u`) — APs and page up with no uplink, so an uplink can be
+  chosen from a phone. The page hands control back once one is picked.
+- **Uplink watchdog** (`-w <ssid>`) — repairs exactly one failure: the link still
+  says `wpa_state=COMPLETED` but the default gateway stops answering. Healthy →
+  check every 60 s; one miss → recheck in 5 s; five misses → one rebuild.
+  A link that leaves `COMPLETED` is left to `wpa_supplicant`.
+- **Persistent log** — `/fhconf/mytools/ext.log`, append-only, rotated at 64 KB.
+  `up=` comes from `/proc/uptime` because the router has no RTC.
+- **Web page** — status, clients, uplink scan/connect, SSID/password/hostname/MAC,
+  AP on/off, reachable only on the LAN bridge.
 
-## Install
+The web UI is plain HTML and BusyBox CGIs: no framework, no build. Sessions are a
+300-second hard cap from login, one live session at a time; a second device is
+refused.
 
-Place these files on the router:
+## ESP32 bridge
 
-| From the repo | On the router |
+`esp32/main.cpp` is an ESP32 firmware with an embedded phone-sized page.
+
+- **Boot break** — on power-on it makes one precheck (three newlines, one Ctrl+C).
+  A shell that answers is left alone. Otherwise it sends Ctrl+C for the full 60 s,
+  probes for a prompt, silences kernel messages with `dmesg -n 1`, and runs
+  `extender.sh -u`.
+- **Prompt detection** — any short line (≤ 48 chars) ending in `#`, after ANSI
+  escapes are stripped. That covers `#`, `~ #`, `/#`, `root@host:/#` without
+  matching boot comments like `# starting httpd`.
+- **Terminal page** — WebSocket console, command presets generated from one
+  firmware table, a 500-line scrollback, and a font size that follows the screen.
+
+Wiring: router UART TX → GPIO 26, router UART RX → GPIO 25, common ground,
+115200 8N1. The ESP32 raises `ESP32_Router_Bridge` and serves the console at
+`http://router-bridge.local`. The AP password is set by `AP_PASS` in
+`esp32/main.cpp` — change it before flashing for real use.
+
+## Layout
+
+| Path | What it is |
 |---|---|
-| `extender.sh` | `/fhconf/mytools/extender.sh` |
-| `web/start.sh` | `/fhconf/mytools/web/start.sh` |
-| `web/www/` | `/fhconf/mytools/web/www/` |
+| `extender.sh` | Router engine: radios, bridge, DHCP/NAT, watchdog, log |
+| `web/start.sh` | Starts BusyBox `httpd` and stores the page login hash |
+| `web/www/` | Page and CGIs |
+| `web/tests/` | Host tests, 12 suites, PC only |
+| `esp32/main.cpp` | Firmware, boot-break state machine, embedded page |
+| `esp32/console_logic.h` | Prompt/login predicates, kept pure for testing |
+| `esp32/tests/` | Host tests for those predicates, 40 checks |
 
-Then run, from the router shell:
+## Tests
+
+Nothing in the test folders is deployed to the router. The web suites shim the
+router commands and use a temporary log; the ESP32 suite compiles the predicates
+on the host.
 
 ```sh
-sh /fhconf/mytools/extender.sh      # scan, pick the uplink, enter its password
-sh /fhconf/mytools/web/start.sh     # first run asks for the page password
+sh web/tests/run-all.sh        # 12 suites
+sh esp32/tests/run-tests.sh    # 40 checks, needs g++
 ```
 
-Open `http://<br0-ip>/` (usually `http://192.168.50.1/`) and sign in as `admin`.
+Optional browser check (needs Playwright + Chromium):
 
-`start.sh` writes `passwd`, `httpd.conf` and `httpd.pid` next to itself. The first two are mode 600. To reset the page password, delete `passwd` and run `start.sh` again.
+```sh
+python3 web/tests/browser/setup_banner.py
+```
 
-## Commands
+## Running it on a router
 
-| Command | Action |
-|---|---|
-| `sh extender.sh` | Scan and connect to an uplink |
-| `sh extender.sh -r` | List saved networks, choose one |
-| `sh extender.sh -r 2` | Reconnect to saved network 2 |
-| `sh extender.sh -r -d 2` | Delete saved network 2 |
-| `sh extender.sh -s` | Status: uplink, both APs, clients |
-| `sh extender.sh -k` | Stop and restore default routing |
-| `sh extender.sh -h` | Help |
+This is a showcase project, but it does run. Prerequisites: root on the ONT, a
+writable `/fhconf`, and the BusyBox tools listed above. Getting the root shell is
+the part the ESP32 handles; other units may differ.
 
-## Web page
+```sh
+# On the router
+mkdir -p /fhconf/mytools
+# extender.sh -> /fhconf/mytools/extender.sh
+# web/        -> /fhconf/mytools/web/
 
-| Card | What it does |
-|---|---|
-| Status | Hostname, uplink, internet, both APs, client counts. Refresh button and 20s auto-refresh. |
-| Devices | Client name, interface, IP, MAC. Names come from the DHCP hostname. |
-| Connect to uplink | Scan nearby Wi-Fi or pick a saved network, then connect. |
-| Test connection | Ping the gateway and the internet. |
-| WiFi AP On/Off | Toggle `wl0.1` and `wl1` live. Runtime only. |
-| SSID | Rename either AP, set the 2.4GHz WPA2 password. Restore returns names to defaults. |
-| Hostname & MAC | Router hostname and `wl1` MAC. Restore returns them to defaults. |
+sh /fhconf/mytools/extender.sh        # scan, pick the uplink, enter its password
+sh /fhconf/mytools/web/start.sh       # first run asks for the page password
+```
 
-Restore opens a command palette. Closing it changes nothing.
+Open `http://192.168.50.1/` and sign in as `admin`. For a headless start:
 
-## Where settings live
+```sh
+sh /fhconf/mytools/extender.sh -u     # APs + page, no uplink
+```
 
-| File | Holds | Survives reboot |
-|---|---|---|
-| `/fhconf/mytools/passwords` | Uplink networks (SSID, security, password) | yes |
-| `/fhconf/mytools/ssid.conf` | AP names | yes |
-| `/fhconf/mytools/mac.conf` | Custom MACs | yes |
-| `/fhconf/mytools/wpa.conf` | 2.4GHz WPA2 password | yes |
-| `/tmp/hostname.conf` | Router hostname | no |
-| `/tmp/ext_ap_state` | AP on/off state | no |
-| `/tmp/udhcpd.leases` | DHCP leases | no |
+For the ESP32, copy `esp32/main.cpp` and `esp32/console_logic.h` into a
+PlatformIO `src/` directory, build, and flash. Wire the UART as above.
 
 ## Known limits
 
-- **`wl0` cannot take a custom MAC.** The uplink rejects it at Layer 2, so the factory MAC is used while reconnecting. A custom MAC applies to `wl1` only.
-- **`wl0.1` has no independent MAC.** It shares the `wl0` radio and the uplink channel.
-- **The APs are open by default.** The 2.4GHz AP can take a WPA2 password from the page; `wl1` stays open.
-- **The page is plain HTTP.** The session cookie can be sniffed by anyone on the same Wi-Fi. This is a home tool, not a hardened appliance. It listens on `br0` only, never on the uplink.
-- **Sessions end after 5 idle minutes.** Three wrong logins trigger a 60-second lockout.
-- **AP on/off state is not saved.** It resets when the extender restarts.
-
-
-## Roadmap
-
-- **Setup mode.** Boot to a 2.4GHz AP before any uplink exists, then configure everything from a phone. Blocked on one hardware test: whether `wl0.1` beacons while `wl0` is unassociated.
-- **One boot script.** Start the page and the extender together, with an ESP32 that breaks boot and types one line.
-- **`start.sh` retry loop.** Let it launch before `br0` exists and bind when the bridge appears.
+- The watchdog's rebuild path is implemented and logged, but it has not yet been
+  triggered by a real gateway outage on this hardware.
+- The page is plain HTTP and the APs are open by default; this is a home tool,
+  not a hardened appliance.
+- `wl0` cannot take a custom MAC — the uplink rejects it at Layer 2.
+- The screenshots are rendered from the project's own page code with demo data,
+  not photographed from the router.
 
 ## License
 

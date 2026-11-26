@@ -5,13 +5,19 @@
 # Protected by 5-min cookie session.
 export PATH=$PATH:/fhrom/bin:/usr/sbin:/sbin:/bin
 umask 077
+SESS_DIR="${EXT_STATE_DIR:-/tmp}"
+
+# Log through the engine so the page and the engine share one file and format.
+log_event() { :; }
+EXTENDER_SH="${EXTENDER_SH:-/fhconf/mytools/extender.sh}"
+[ -r "$EXTENDER_SH" ] && EXT_LOG_ONLY=1 . "$EXTENDER_SH" 2>/dev/null
 
 # Session check (5-min sliding idle, browser-close cookie)
 COOK=$(printf '%s' "$HTTP_COOKIE" | tr ';' '\n' | sed 's/^ *//' | grep '^session=' | cut -d= -f2 | tr -d ' \r')
-SF="/tmp/ext_sess_$COOK"
+SF="$SESS_DIR/ext_sess_$COOK"
 NOW=$(date +%s)
 SEEN=$(cat "$SF" 2>/dev/null)
-case "$SEEN" in ''|*[!0-9]*) AUTH=0;; *) AGE=$((NOW-SEEN)); if [ "$AGE" -le 300 ]; then AUTH=1; printf '%s\n' "$NOW" > "$SF"; else AUTH=0; rm -f "$SF"; fi;; esac
+case "$SEEN" in ''|*[!0-9]*) AUTH=0;; *) AGE=$((NOW-SEEN)); if [ "$AGE" -le 300 ]; then AUTH=1; else AUTH=0; rm -f "$SF"; fi;; esac
 # Test override: TEST_FORCE_AUTH=1 bypasses locally (no session file) - never set on router
 if [ "$TEST_FORCE_AUTH" = "1" ] && [ -z "$COOK" ]; then AUTH=1; fi
 if [ "$AUTH" != "1" ]; then
@@ -37,7 +43,7 @@ get() { printf '%s' "$BODY" | tr '&' '\n' | grep "^$1=" | head -n1 | cut -d= -f2
 # Read POST body
 BODY=$(cat)
 echo "Content-Type: text/plain"
-bad() { echo "Status: 400 Bad Request"; echo ""; echo "$1"; exit 0; }
+bad() { log_event "change wpa fail"; echo "Status: 400 Bad Request"; echo ""; echo "$1"; exit 0; }
 
 # Validate WPA2 password: 8 to 63 chars, no pipe or quote (config is pipe-delimited, hostapd config has no quoting)
 valid_pass() {
@@ -85,6 +91,7 @@ if [ -n "$RESTORE_WPA" ]; then
   chmod 600 "$WPA_CONF"
   CHANGED=1
   DID_CLEAR=1
+  log_event "change wpa24 cleared ok"
 fi
 
 # --- Set WPA2 password ---
@@ -96,6 +103,8 @@ if [ -n "$WPA_PASS" ]; then
   chmod 600 "$WPA_CONF"
   CHANGED=1
   DID_SET=1
+  # The passphrase itself is never written to the log.
+  log_event "change wpa24 set ok"
 fi
 
 # --- AP on/off toggle (runtime only, no persistence) ---
@@ -169,6 +178,7 @@ HOSTAPD_EOF
     chmod 600 "$AP_STATE"
     CHANGED=1
     DID_STATE=1
+    log_event "change ap ok iface=$IFACE state=$VAL"
     STATE_MSG="$STATE_MSG $IFACE → $VAL;"
   fi
 done

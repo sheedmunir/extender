@@ -2,12 +2,13 @@
 # scan.cgi - nearby WiFi networks (SSID + signal + security), strongest first.
 export PATH=$PATH:/fhrom/bin:/usr/sbin:/sbin:/bin
 umask 077
+SESS_DIR="${EXT_STATE_DIR:-/tmp}"
 
 COOK=$(printf '%s' "$HTTP_COOKIE" | tr ';' '\n' | sed 's/^ *//' | grep '^session=' | cut -d= -f2 | tr -d ' \r')
-SF="/tmp/ext_sess_$COOK"
+SF="$SESS_DIR/ext_sess_$COOK"
 NOW=$(date +%s)
 SEEN=$(cat "$SF" 2>/dev/null)
-case "$SEEN" in ''|*[!0-9]*) AUTH=0;; *) AGE=$((NOW-SEEN)); if [ "$AGE" -le 300 ]; then AUTH=1; printf '%s\n' "$NOW" > "$SF"; else AUTH=0; rm -f "$SF"; fi;; esac
+case "$SEEN" in ''|*[!0-9]*) AUTH=0;; *) AGE=$((NOW-SEEN)); if [ "$AGE" -le 300 ]; then AUTH=1; else AUTH=0; rm -f "$SF"; fi;; esac
 if [ "$AUTH" != "1" ]; then
   echo "Content-Type: text/plain"
   echo "Status: 401 Unauthorized"

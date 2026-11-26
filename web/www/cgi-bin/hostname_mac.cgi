@@ -4,13 +4,19 @@
 # Protected by 5-min cookie session.
 export PATH=$PATH:/fhrom/bin:/usr/sbin:/sbin:/bin
 umask 077
+SESS_DIR="${EXT_STATE_DIR:-/tmp}"
+
+# Log through the engine so the page and the engine share one file and format.
+log_event() { :; }
+EXTENDER_SH="${EXTENDER_SH:-/fhconf/mytools/extender.sh}"
+[ -r "$EXTENDER_SH" ] && EXT_LOG_ONLY=1 . "$EXTENDER_SH" 2>/dev/null
 
 # Session check (5-min sliding idle, browser-close cookie)
 COOK=$(printf '%s' "$HTTP_COOKIE" | tr ';' '\n' | sed 's/^ *//' | grep '^session=' | cut -d= -f2 | tr -d ' \r')
-SF="/tmp/ext_sess_$COOK"
+SF="$SESS_DIR/ext_sess_$COOK"
 NOW=$(date +%s)
 SEEN=$(cat "$SF" 2>/dev/null)
-case "$SEEN" in ''|*[!0-9]*) AUTH=0;; *) AGE=$((NOW-SEEN)); if [ "$AGE" -le 300 ]; then AUTH=1; printf '%s\n' "$NOW" > "$SF"; else AUTH=0; rm -f "$SF"; fi;; esac
+case "$SEEN" in ''|*[!0-9]*) AUTH=0;; *) AGE=$((NOW-SEEN)); if [ "$AGE" -le 300 ]; then AUTH=1; else AUTH=0; rm -f "$SF"; fi;; esac
 # Test override: TEST_FORCE_AUTH=1 bypasses locally (no session file) - never set on router
 if [ "$TEST_FORCE_AUTH" = "1" ] && [ -z "$COOK" ]; then AUTH=1; fi
 if [ "$AUTH" != "1" ]; then
@@ -36,7 +42,7 @@ get() { printf '%s' "$BODY" | tr '&' '\n' | grep "^$1=" | head -n1 | cut -d= -f2
 # Read POST body
 BODY=$(cat)
 echo "Content-Type: text/plain"
-bad() { echo "Status: 400 Bad Request"; echo ""; echo "$1"; exit 0; }
+bad() { log_event "change settings fail"; echo "Status: 400 Bad Request"; echo ""; echo "$1"; exit 0; }
 
 # Validate MAC format: XX:XX:XX:XX:XX:XX
 valid_mac() {
@@ -84,11 +90,13 @@ if [ -n "$RESTORE_SSID" ]; then
   esac
   CHANGED=1
   DID_SSID=1
+  log_event "change ssid-restore ok target=$RESTORE_SSID"
 fi
 
 RESTORE_HOSTNAME=$(dec "$(get restore_hostname)")
 if [ -n "$RESTORE_HOSTNAME" ]; then
   HOSTNAME_FILE="/tmp/hostname.conf"
+  log_event "change hostname-restore ok"
   rm -f "$HOSTNAME_FILE"
   # Re-run udhcpc without hostname option
   killall udhcpc 2>/dev/null
@@ -119,12 +127,14 @@ if [ -n "$RESTORE_MAC" ]; then
   chmod 600 "$MAC_CONF"
   CHANGED=1
   DID_RESTORE_MAC=1
+  log_event "change mac-restore ok iface=$RESTORE_MAC"
 fi
 
 # --- Hostname change ---
 HOSTNAME=$(dec "$(get hostname)")
 if [ -n "$HOSTNAME" ]; then
   valid_hostname "$HOSTNAME" || bad "Invalid hostname (letters, digits, hyphens only, max 63)."
+  OLD_HOST=$(cat /tmp/hostname.conf 2>/dev/null)
   killall udhcpc 2>/dev/null
   sleep 1
   if ! udhcpc -i wl0 -x hostname:"$HOSTNAME" -s /var/dhcp.script -t 5 -T 3 -n >/dev/null 2>&1; then
@@ -135,6 +145,7 @@ if [ -n "$HOSTNAME" ]; then
   chmod 600 "$HOSTNAME_FILE"
   CHANGED=1
   DID_HOSTNAME=1
+  log_event "change hostname ok old=\"$OLD_HOST\" new=\"$HOSTNAME\""
 fi
 
 # --- MAC changes: save to persistence file only (no auto-restart) ---
@@ -156,9 +167,11 @@ for pair in "mac5g:wl1"; do
   VAL=$(dec "$(get "$FIELD")")
   if [ -n "$VAL" ]; then
     valid_mac "$VAL" || bad "Invalid MAC for $IFACE (use XX:XX:XX:XX:XX:XX)."
+    OLD_MAC=$(sed -n "s/^$IFACE=//p" "$MAC_CONF" 2>/dev/null | head -n1)
     save_mac "$IFACE" "$VAL"
     CHANGED=1
     DID_MAC=1
+    log_event "change mac ok iface=$IFACE old=${OLD_MAC:-none} new=$VAL"
   fi
 done
 

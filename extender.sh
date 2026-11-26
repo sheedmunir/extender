@@ -3,17 +3,53 @@
 # status, and teardown. Run with sh extender.sh -h for usage.
 
 export PATH=$PATH:/fhrom/bin:/usr/sbin:/sbin:/bin
-CC="US"
+# AU: 2.4GHz channels 1-13 and the high-power table. US stops at 11, which made
+# an uplink on channel 13 invisible to the scan (and unbroadcastable by hostapd).
+CC="AU"
 TAB=$(printf '\t')
 umask 077
 trap 'stty echo 2>/dev/null' EXIT
 trap 'stty echo 2>/dev/null; exit 1' INT
 
 # ------------------------------------------------------------------ config
-TOOLS_DIR="/fhconf/mytools"
+TOOLS_DIR="${EXT_TOOLS_DIR:-/fhconf/mytools}"
+STATE_DIR="${EXT_STATE_DIR:-/tmp}"
+SETUP_MARKER="$STATE_DIR/ext_setup_mode"
+SETUP_STATE="$STATE_DIR/ext_setup_state"
+SETUP_LOCK="$STATE_DIR/ext_setup.lock"
+WATCH_PID="$STATE_DIR/ext_watch.pid"
 PASS_FILE="$TOOLS_DIR/passwords"
 SSID_5G="Ext5G"
 SSID_2G="Ext"
+
+# ------------------------------------------------------------------ log
+# Append-only record beside the tools: /tmp dies on a boot break, so a failure
+# cannot be inspected afterwards without this. One line per event:
+#   <epoch> up=<secs> <event> [k=v ...]
+# up= is the only reliable time base (no RTC); epoch is there to sort.
+# Logging must never change behavior: every write is best effort, the file is
+# 600 via umask 077, and rotation keeps one previous generation (128 KB total).
+LOG_FILE="${EXT_LOG:-$TOOLS_DIR/ext.log}"
+
+log_event() {
+  {
+    _lnow=$(date +%s 2>/dev/null)
+    case "$_lnow" in ''|*[!0-9]*) _lnow=0 ;; esac
+    _lup=$(sed -n 's/\..*//p' /proc/uptime 2>/dev/null | head -n 1)
+    case "$_lup" in ''|*[!0-9]*) _lup=0 ;; esac
+    _lsz=$(wc -c < "$LOG_FILE" 2>/dev/null)
+    case "$_lsz" in ''|*[!0-9]*) _lsz=0 ;; esac
+    if [ "$_lsz" -gt 65536 ]; then
+      mv "$LOG_FILE" "$LOG_FILE.1" 2>/dev/null
+    fi
+    printf '%s up=%s %s\n' "$_lnow" "$_lup" "$*" >> "$LOG_FILE"
+  } 2>/dev/null
+  return 0
+}
+
+# Sourced by the web CGIs for log_event only: stop before the config block so a
+# page request never creates files or installs traps.
+[ "${EXT_LOG_ONLY:-0}" = 1 ] && return 0 2>/dev/null || true
 
 # Load saved SSIDs from persistence file (overrides defaults; corrupted -> defaults)
 SSID_CONF="$TOOLS_DIR/ssid.conf"
@@ -86,6 +122,7 @@ mkdir -p "$TOOLS_DIR"
 # ------------------------------------------------------------------ argument parsing (before anything touches the radios)
 MODE=scan
 RNUM=""
+WN=""
 
 case "$1" in
   "")
@@ -100,6 +137,8 @@ Usage:
   sh $0 -r -d <N>     Delete saved network N
   sh $0 -s            Show current status (uplink, both APs, clients)
   sh $0 -k            Stop the extender and clean up
+  sh $0 -u            Setup mode: APs + page, no uplink (pick one in the browser)
+  sh $0 -w <SSID>     Watch the uplink; rebuild if it drops and comes back
   sh $0 -h            Show this help
 USAGE
     exit 0
@@ -109,6 +148,13 @@ USAGE
     ;;
   -k)
     MODE=kill
+    ;;
+  -u)
+    MODE=setup
+    ;;
+  -w)
+    MODE=watch
+    WN="$2"
     ;;
   -r)
     if [ "$2" = "-d" ]; then
@@ -120,6 +166,10 @@ USAGE
     else
       MODE=reconnect_list
     fi
+    ;;
+  --finish)
+    MODE=finish
+    RNUM="$2"
     ;;
   *)
     echo "Unknown option: $1"
@@ -195,6 +245,8 @@ teardown() {
   iptables -F 2>/dev/null
   iptables -t nat -F 2>/dev/null
   echo 0 > /proc/sys/net/ipv4/ip_forward 2>/dev/null
+  rm -f "$SETUP_MARKER"
+  watch_stop kill
   echo "Stopped."
 }
 
@@ -222,6 +274,283 @@ delete_saved() {
   return 0
 }
 
+# Reports whether a candidate LAN overlaps the uplink address $UP_IP/$UP_PFX.
+subnet_busy() {
+  if [ "$UP_PFX" -ge 24 ]; then
+    case "$UP_IP." in "$1".*) return 0 ;; esac
+  elif [ "$UP_PFX" -ge 16 ]; then
+    pre=${1%.*}
+    case "$UP_IP." in "$pre".*) return 0 ;; esac
+  elif [ "$UP_PFX" -ge 8 ]; then
+    pre=${1%%.*}
+    case "$UP_IP." in "$pre".*) return 0 ;; esac
+  else
+    return 0
+  fi
+  return 1
+}
+
+# Echoes the first candidate subnet that does not overlap the uplink,
+# walking 192.168.50 192.168.1 192.168.77 172.16.50 10.77.77.
+# Echoes nothing and returns 1 when all five are busy.
+pick_lan() {
+  for cand in 192.168.50 192.168.1 192.168.77 172.16.50 10.77.77; do
+    subnet_busy "$cand" || { printf '%s\n' "$cand"; return 0; }
+  done
+  return 1
+}
+
+# The uplink's channel; wl0.1 rides the same radio, so hostapd must use it,
+# and 6 is only a last resort (no channel means hostapd cannot start).
+uplink_channel() {
+  _ch=$(wl -i wl0 status 2>/dev/null | sed -n 's/.*Primary channel: *\([0-9]*\).*/\1/p')
+  printf '%s\n' "${_ch:-6}"
+}
+
+lock_acquire() {
+  if [ -f "$SETUP_LOCK" ]; then
+    oldpid=$(cat "$SETUP_LOCK" 2>/dev/null)
+    case "$oldpid" in
+      ''|*[!0-9]*) ;;
+      $$) ;; # a finish rollback re-enters lock_acquire; never kill ourselves
+      *)
+        if kill -0 "$oldpid" 2>/dev/null; then
+          kill "$oldpid" 2>/dev/null
+          wait_n=0
+          while [ "$wait_n" -lt 2 ] && kill -0 "$oldpid" 2>/dev/null; do
+            sleep 1
+            wait_n=$((wait_n + 1))
+          done
+        fi
+        ;;
+    esac
+  fi
+  printf '%s' "$$" > "$SETUP_LOCK"
+  chmod 600 "$SETUP_LOCK"
+}
+
+write_setup_state() {
+  _result=$1
+  _lan=$2
+  _reason=${3:-}
+  printf 'result=%s\nlan=%s\nreason=%s\n' "$_result" "$_lan" "$_reason" > "$SETUP_STATE"
+  chmod 600 "$SETUP_STATE"
+}
+
+setup_fail() {
+  echo "ERROR: setup failed ($1)"
+  write_setup_state failed "" "setup failed ($1)"
+  return 1
+}
+
+setup_mode() {
+  lock_acquire
+  watch_stop setup
+
+  killall tcpsvd udhcpd udhcpc wpa_supplicant hostapd dnsmasq 2>/dev/null
+  rm -rf /var/run/wpa_supplicant
+
+  wl -i wl0 down
+  sleep 1
+  wl radio on
+  wl -i wl0 radio on
+  wl -i wl0 country "$CC"
+  wl -i wl0 apsta 1
+  # No uplink means no channel to follow: pin one, or the virtual BSS cannot
+  # beacon and hostapd dies with "Could not set channel for kernel driver".
+  wl -i wl0 down
+  wl -i wl0 chanspec 2g6/20 2>/dev/null || wl -i wl0 chanspec 6
+  wl -i wl0 up
+  sleep 1
+  wl -i wl0 bss -C 1 up
+
+  wl -i wl0.1 down
+  wl -i wl0.1 ap 1
+  if [ -n "$WPA_2G" ]; then
+    # A saved WPA2 password means hostapd owns wl0.1: leave the interface down
+    # and let hostapd set SSID, channel and security. Pre-configuring it here
+    # makes hostapd die at COUNTRY_UPDATE ("Interface initialization failed").
+    wl -i wl0.1 sgi 1 2>/dev/null
+  else
+    wl -i wl0.1 ssid "$SSID_2G"
+    wl -i wl0.1 auth 0
+    wl -i wl0.1 wpa_auth 0
+    wl -i wl0.1 wsec 0
+    wl -i wl0.1 closed 0
+    wl -i wl0.1 up
+    ifconfig wl0.1 up
+    wl -i wl0.1 bss up 2>/dev/null
+  fi
+
+
+  wl -i wl1 radio off
+
+  mkdir -p /var/run/wpa_supplicant
+  printf '%s\n' 'ctrl_interface=/var/run/wpa_supplicant' > /var/wpa.conf
+  wpa_supplicant -B -i wl0 -D nl80211 -c /var/wpa.conf >/dev/null 2>&1
+
+  ifconfig br0 down 2>/dev/null
+  brctl delbr br0 2>/dev/null
+
+  brctl addbr br0 || { setup_fail "brctl addbr br0"; return 1; }
+  brctl addif br0 wl0.1 || { setup_fail "brctl addif br0 wl0.1"; return 1; }
+  ifconfig lan0 up 2>/dev/null
+  ifconfig lan1 up 2>/dev/null
+  ifconfig lan2 up 2>/dev/null
+  ifconfig lan3 up 2>/dev/null
+  brctl addif br0 lan0 2>/dev/null
+  brctl addif br0 lan1 2>/dev/null
+  brctl addif br0 lan2 2>/dev/null
+  brctl addif br0 lan3 2>/dev/null
+  ifconfig br0 192.168.50.1 netmask 255.255.255.0 up || { setup_fail "ifconfig br0 192.168.50.1 netmask 255.255.255.0 up"; return 1; }
+  if [ -n "$WPA_2G" ]; then
+    cat > /var/hostapd-wl0.1.conf <<HOSTAPD_EOF
+interface=wl0.1
+driver=nl80211
+hw_mode=g
+channel=6
+ssid=$SSID_2G
+wpa=2
+wpa_pairwise=CCMP
+rsn_pairwise=CCMP
+wpa_passphrase=$WPA_2G
+auth_algs=1
+country_code=$CC
+ctrl_interface=/var/run/hostapd
+HOSTAPD_EOF
+    setsid hostapd /var/hostapd-wl0.1.conf > /tmp/hostapd-wl0.1.log 2>&1 &
+    sleep 2
+  fi
+
+  ap_status=$(wl -i wl0.1 status 2>/dev/null)
+  case "$ap_status" in *'Not associated'*|'') setup_ok=0 ;; *) setup_ok=1 ;; esac
+  [ "$setup_ok" = 1 ] || { setup_fail "wl0.1 not beaconing"; return 1; }
+
+  printf 'start 192.168.50.100\nend 192.168.50.200\ninterface br0\nlease_file /tmp/udhcpd.leases\noption subnet 255.255.255.0\noption router 192.168.50.1\noption dns 1.1.1.1 8.8.8.8\n' > /tmp/udhcpd.conf
+  touch /tmp/udhcpd.leases
+  udhcpd /tmp/udhcpd.conf &
+  sleep 1
+  ps | grep -q '[u]dhcpd' || { setup_fail "udhcpd"; return 1; }
+
+  printf 'wl0.1=on\nwl1=off\n' > "$AP_STATE"
+  chmod 600 "$AP_STATE"
+
+  sh "$TOOLS_DIR/web/start.sh" || { setup_fail "web/start.sh"; return 1; }
+
+  printf '1' > "$SETUP_MARKER"
+  write_setup_state waiting 192.168.50.1
+
+  echo "Setup mode: join \"$SSID_2G\", open http://192.168.50.1/"
+}
+
+# ------------------------------------------------------------------ uplink watchdog (-w)
+
+# Stops the watcher. Any run that owns the radios must not leave one behind.
+watch_stop() {
+  [ -f "$WATCH_PID" ] || return 0
+  _wp=$(cat "$WATCH_PID" 2>/dev/null)
+  case "$_wp" in ''|*[!0-9]*) ;; *) kill "$_wp" 2>/dev/null ;; esac
+  rm -f "$WATCH_PID"
+  log_event "watch stop reason=${1:-run}"
+}
+
+watch_start() {
+  [ -z "${EXT_NO_WATCH:-}" ] || return 0
+  WATCH_N=$(awk -F'|' -v s="$SSID" '$1 == s {print NR; exit}' "$PASS_FILE" 2>/dev/null)
+  case "$WATCH_N" in ''|*[!0-9]*) return 0 ;; esac
+  # Hold the SSID, not the line number: deleting another entry must not
+  # silently point the watcher at a different network.
+  nohup sh "$0" -w "$SSID" >/dev/null 2>&1 &
+}
+
+# The watchdog repairs exactly one failure: the uplink still reports COMPLETED
+# but nothing gets through (dead path, stale lease, AP blackholing the client).
+# A link that leaves COMPLETED is wpa_supplicant's job - it re-joins in seconds.
+# A dead upstream behind a live gateway is not ours to fix.
+# 0 = gateway answers, 1 = silent, 2 = no default route (the lease is gone).
+watch_gateway() {
+  _gw=$(ip route 2>/dev/null | sed -n 's/^default via \([0-9.]*\).*/\1/p' | head -n 1)
+  [ -n "$_gw" ] || return 2
+  ping -c 1 -W 2 "$_gw" >/dev/null 2>&1 && return 0
+  return 1
+}
+
+# A healthy link is pinged once a minute. The first silence switches to a fast
+# cadence, so a dead path is confirmed in seconds instead of minutes.
+# The same loop is the sampler: every change of wpa_state is recorded, which is
+# the only way a 2-10s drop becomes visible at all.
+watch_mode() {
+  case "$1" in
+    '') echo "usage: sh $0 -w <ssid>"; return 1 ;;
+  esac
+  printf '%s' "$$" > "$WATCH_PID"
+  chmod 600 "$WATCH_PID"
+  _miss=0; _i=0
+  _need=${EXT_WATCH_MISSES:-5}
+  _tick=${EXT_WATCH_TICK:-5}
+  _gw_every=${EXT_WATCH_INTERVAL:-60}
+  _beacon_every=${EXT_WATCH_BEACON:-1800}
+  _gw_acc=$_gw_every
+  _beacon_acc=0
+  _state=""; _min=""; _lines=0
+  while :; do
+    _i=$((_i + 1))
+    _st=$(wpa_cli -i wl0 status 2>/dev/null | sed -n 's/^wpa_state=//p')
+    _st=${_st:-none}
+    if [ "$_st" != "$_state" ]; then
+      _state=$_st
+      # Rate limit: an out-of-range AP cycles SCANNING/ASSOCIATING for hours and
+      # would eat the whole file. Past 20 state lines a minute, keep the up/down
+      # transitions only; one line per tick at most either way.
+      _mnow=$(date +%s 2>/dev/null)
+      case "$_mnow" in ''|*[!0-9]*) _mnow=0 ;; esac
+      _mnow=$((_mnow / 60))
+      [ "$_mnow" = "$_min" ] || { _min=$_mnow; _lines=0; }
+      _lines=$((_lines + 1))
+      if [ "$_lines" -le 20 ]; then
+        log_event "link state=$_st"
+      else
+        case "$_st" in
+          COMPLETED) log_event "link up" ;;
+          *) log_event "link down state=$_st" ;;
+        esac
+      fi
+    fi
+    _beacon_acc=$((_beacon_acc + _tick))
+    if [ "$_beacon_acc" -ge "$_beacon_every" ]; then
+      _beacon_acc=0
+      log_event "alive state=$_st"
+    fi
+    _gw_acc=$((_gw_acc + _tick))
+    if [ "$_st" = COMPLETED ]; then
+      if [ "$_gw_acc" -ge "$_gw_every" ] || [ "$_miss" -gt 0 ]; then
+        _gw_acc=0
+        watch_gateway
+        case $? in
+          0) _miss=0 ;;
+          2) _miss=$_need ;;
+          *) _miss=$((_miss + 1)) ;;
+        esac
+        if [ "$_miss" -ge "$_need" ]; then
+          _n=$(awk -F'|' -v s="$1" '$1 == s {print NR; exit}' "$PASS_FILE" 2>/dev/null)
+          case "$_n" in ''|*[!0-9]*) return 0 ;; esac
+          log_event "watch rebuild ssid=$1"
+          nohup sh "${EXT_WATCH_REPAIR:-$0}" -r "$_n" >/dev/null 2>&1 &
+          return 0
+        fi
+      fi
+    else
+      _miss=0
+      _gw_acc=$_gw_every
+    fi
+    [ -n "${EXT_WATCH_ITER:-}" ] && [ "$_i" -ge "$EXT_WATCH_ITER" ] && return 0
+    sleep "$_tick"
+  done
+}
+
+# Test seam: source this file with EXT_FUNCS_ONLY=1 to load only the helpers.
+[ "${EXT_FUNCS_ONLY:-0}" = 1 ] && return 0 2>/dev/null || true
+
 # ------------------------------------------------------------------ early exits: these never touch cleanup/radios
 
 if [ "$MODE" = status ]; then
@@ -239,17 +568,61 @@ if [ "$MODE" = delete ]; then
   exit $?
 fi
 
+if [ "$MODE" = setup ]; then
+  setup_mode || exit 1
+  exit 0
+fi
+
+if [ "$MODE" = watch ]; then
+  watch_mode "$WN"
+  exit $?
+fi
+
 # ------------------------------------------------------------------ everything below is the scan / reconnect / connect flow
+
+# Any run other than -u or --finish leaves setup mode: the dashboard keys its
+# banner off the marker, and --finish owns it until it succeeds or rolls back.
+# A manual run also takes over from the watcher, so it can never race it.
+watch_stop run
+[ "$MODE" = finish ] || rm -f "$SETUP_MARKER"
+
+case "$MODE" in
+  reconnect_num) _run_mode=num ;;
+  finish)        _run_mode=finish ;;
+  *)             _run_mode=flow ;;
+esac
+log_event "run mode=$_run_mode"
 
 dmesg -n 1
 
-start_scanner() {
+# Stop the running station and wait for it to release the radio. A fixed 1s
+# sleep is not enough when the old process is slow to die, and the start that
+# loses that race fails silently, costing the whole join timeout.
+wpa_stop() {
   killall wpa_supplicant 2>/dev/null
+  _t=0
+  while [ "$_t" -lt 5 ]; do
+    ps 2>/dev/null | grep -q '[w]pa_supplicant' || break
+    sleep 1
+    _t=$((_t + 1))
+  done
+  rm -rf /var/run/wpa_supplicant
+  mkdir -p /var/run/wpa_supplicant
+}
+
+# Start it once; if it fails to come up (stale control socket), clear and retry.
+wpa_start() {
+  wpa_supplicant -B -i wl0 -D nl80211 -c "$1" >/dev/null 2>&1 && return 0
   sleep 1
   rm -rf /var/run/wpa_supplicant
   mkdir -p /var/run/wpa_supplicant
+  wpa_supplicant -B -i wl0 -D nl80211 -c "$1" >/dev/null 2>&1
+}
+
+start_scanner() {
+  wpa_stop
   echo 'ctrl_interface=/var/run/wpa_supplicant' > /var/wpa.conf
-  wpa_supplicant -B -i wl0 -D nl80211 -c /var/wpa.conf >/dev/null 2>&1
+  wpa_start /var/wpa.conf
   sleep 2
 }
 
@@ -364,10 +737,7 @@ ask_password() {
 }
 
 connect_wifi() {
-  killall wpa_supplicant 2>/dev/null
-  sleep 1
-  rm -rf /var/run/wpa_supplicant
-  mkdir -p /var/run/wpa_supplicant
+  wpa_stop
   # Convert SSID to hex for wpa_supplicant (xxd may not exist on all routers)
   if command -v xxd >/dev/null 2>&1; then
     HEX=$(printf '%s' "$SSID" | xxd -p | tr -d '\n')
@@ -404,7 +774,7 @@ connect_wifi() {
     wl -i wl0 up 2>/dev/null
     sleep 1
   fi
-  wpa_supplicant -B -i wl0 -D nl80211 -c /var/wpa.conf >/dev/null 2>&1
+  wpa_start /var/wpa.conf
   saw=0
   t=0
   while [ $t -lt 25 ]; do
@@ -412,7 +782,7 @@ connect_wifi() {
     t=$((t + 1))
     st=$(wpa_cli -i wl0 status 2>/dev/null | sed -n 's/^wpa_state=//p')
     case "$st" in
-      COMPLETED) rm -f /var/wpa.conf; return 0 ;;
+      COMPLETED) rm -f /var/wpa.conf; log_event "joined ssid=$SSID sec=$SEC"; return 0 ;;
       ASSOCIATED|4WAY_HANDSHAKE|GROUP_HANDSHAKE) saw=1 ;;
       DISCONNECTED|INACTIVE) [ $saw = 1 ] && { rm -f /var/wpa.conf; return 2; } ;;
     esac
@@ -457,6 +827,60 @@ join_network() {
   return 1
 }
 
+# Resolve saved network index and join it, at most <attempts> times total.
+join_saved() {
+  _choice=$1
+  _attempts=$2
+  _n=1
+  SSID=""
+  SEC=""
+  PASS=""
+  while IFS='|' read -r s_ssid s_sec s_pass; do
+    [ -n "$s_ssid" ] || continue
+    if [ "$_n" -eq "$_choice" ]; then
+      SSID="$s_ssid"
+      SEC="$s_sec"
+      PASS="$s_pass"
+      break
+    fi
+    _n=$((_n + 1))
+  done < "$PASS_FILE"
+  if [ -z "$SSID" ]; then
+    JOIN_REASON="no saved network $_choice"
+    return 1
+  fi
+  _n=1
+  while [ "$_n" -le "$_attempts" ]; do
+    echo "Connecting to \"$SSID\"..."
+    connect_wifi
+    _rc=$?
+    PASS=""
+    if [ "$_rc" -eq 0 ]; then
+      JOIN_REASON=""
+      return 0
+    fi
+    if [ "$_rc" -eq 2 ]; then
+      JOIN_REASON="wrong password"
+    else
+      JOIN_REASON="no answer"
+    fi
+    _n=$((_n + 1))
+  done
+  return 1
+}
+
+# A finish run failed: rebuild setup mode and publish the reason before exiting.
+# $1 = reason for the state file; $2 = message to print (defaults to the reason).
+finish_fail() {
+  FF_REASON=$1
+  FF_MESSAGE=${2:-$1}
+  log_event "fallback reason=$FF_REASON"
+  setup_mode || printf '1' > "$SETUP_MARKER"
+  write_setup_state failed "" "$FF_REASON"
+  printf '%s\n' "$FF_MESSAGE"
+  exit 1
+}
+
 get_address() {
   cat > /var/dhcp.script <<'DHCP_EOF'
 #!/bin/sh
@@ -473,20 +897,9 @@ DHCP_EOF
   udhcpc -i wl0 -s /var/dhcp.script -t 5 -T 3 -n >/dev/null 2>&1
 }
 
-subnet_busy() {
-  if [ "$UP_PFX" -ge 24 ]; then
-    case "$UP_IP." in "$1".*) return 0 ;; esac
-  elif [ "$UP_PFX" -ge 16 ]; then
-    pre=${1%.*}
-    case "$UP_IP." in "$pre".*) return 0 ;; esac
-  elif [ "$UP_PFX" -ge 8 ]; then
-    pre=${1%%.*}
-    case "$UP_IP." in "$pre".*) return 0 ;; esac
-  else
-    return 0
-  fi
-  return 1
-}
+if [ "$MODE" = finish ]; then
+  lock_acquire
+fi
 
 echo "== 1/6  Cleaning up"
 killall tcpsvd udhcpd udhcpc wpa_supplicant hostapd dnsmasq 2>/dev/null
@@ -507,6 +920,9 @@ done
 iptables -F
 iptables -t nat -F
 if ! iptables -t nat -L >/dev/null 2>&1; then
+  if [ "$MODE" = finish ]; then
+    finish_fail "firewall tables unavailable"
+  fi
   echo "ERROR: the firewall tables are not available, so sharing cannot work."
   echo "       Run: lsmod | grep -E 'nat|ip_tables'   and check dmesg."
   exit 1
@@ -515,9 +931,15 @@ wl -i wl0 country $CC 2>/dev/null
 
 echo
 
-if [ "$MODE" = reconnect_list ] || [ "$MODE" = reconnect_num ]; then
+if [ "$MODE" = reconnect_list ] || [ "$MODE" = reconnect_num ] || [ "$MODE" = finish ]; then
     echo "== 2/6  Loading saved networks..."
     if [ ! -s "$PASS_FILE" ]; then
+        if [ "$MODE" = finish ]; then
+          finish_fail "no saved network $RNUM"
+        fi
+        if [ "$MODE" = reconnect_num ]; then
+          finish_fail "Reconnect failed: no saved networks"
+        fi
         echo "Error: no saved networks yet in $PASS_FILE."
         echo "Run 'sh $0' (no -r) to scan and connect, which saves it for next time."
         exit 1
@@ -537,60 +959,68 @@ if [ "$MODE" = reconnect_list ] || [ "$MODE" = reconnect_num ]; then
     done < "$PASS_FILE"
     echo
 
-    if [ "$MODE" = reconnect_num ]; then
+    if [ "$MODE" = reconnect_num ] || [ "$MODE" = finish ]; then
         case "$RNUM" in
           ''|*[!0-9]*)
+            if [ "$MODE" = finish ]; then
+              finish_fail "no saved network $RNUM"
+            fi
+            if [ "$MODE" = reconnect_num ]; then
+              finish_fail "Reconnect failed: bad network number"
+            fi
             echo "Please give a number after -r, for example: sh $0 -r 2"
             exit 1
             ;;
         esac
         choice="$RNUM"
-        echo "Reconnecting directly to saved network $choice..."
+        if [ "$MODE" = finish ]; then
+          echo "Finishing setup with saved network $choice..."
+        else
+          echo "Reconnecting directly to saved network $choice..."
+        fi
     else
         printf "Choose a number to reconnect: "
         read -r choice
     fi
 
-    selected_ssid=""
-    selected_sec=""
-    selected_pass=""
-    i=1
-    while IFS='|' read -r s_ssid s_sec s_pass; do
-        [ -n "$s_ssid" ] || continue
-        if [ "$i" -eq "$choice" ]; then
-            selected_ssid="$s_ssid"
-            selected_sec="$s_sec"
-            selected_pass="$s_pass"
-            break
-        fi
-        i=$((i + 1))
-    done < "$PASS_FILE"
-
-    if [ -z "$selected_ssid" ]; then
-        echo "No saved network number $choice."
-        exit 1
-    fi
-
-    SSID="$selected_ssid"
-    SEC="$selected_sec"
-    PASS="$selected_pass"
-
-    echo "Connecting to saved network: $SSID..."
     start_scanner
-    connect_wifi
-    rc=$?
-    PASS=""
-    if [ $rc -ne 0 ]; then
-        echo "ERROR: failed to connect to saved network \"$SSID\"."
-        echo
-        echo "Next steps:"
-        echo "  Run 'sh $0' to scan and pick a network (new or saved)."
-        echo "  If the password changed, pick \"$SSID\" from that list and"
-        echo "  choose to enter a new password when asked."
-        exit 1
+    if [ "$MODE" = finish ]; then
+        join_saved "$choice" 2
+        rc=$?
+        if [ "$rc" -ne 0 ]; then
+            finish_fail "$JOIN_REASON"
+        fi
+    else
+        # Three joins, not one: a far uplink routinely misses the first.
+        join_saved "$choice" 3
+        rc=$?
+        if [ "$rc" -ne 0 ]; then
+            if [ "$JOIN_REASON" = "no saved network $choice" ]; then
+                echo "No saved network number $choice."
+            else
+                echo "ERROR: failed to connect to saved network \"$SSID\"."
+                echo
+                echo "Next steps:"
+                echo "  Run 'sh $0' to scan and pick a network (new or saved)."
+                echo "  If the password changed, pick \"$SSID\" from that list and"
+                echo "  choose to enter a new password when asked."
+            fi
+            # -r has no rollback of its own: leave a setup AP instead of nothing.
+            if [ "$MODE" = reconnect_num ]; then
+              finish_fail "Reconnect failed: $JOIN_REASON"
+            fi
+            exit 1
+        fi
     fi
     echo "  Connected successfully. Asking for an address..."
     get_address
+    # A lost DHCP reply is common on a weak link; one more round beats
+    # dropping the whole node back to setup mode.
+    if [ -z "$(ip -4 addr show wl0 2>/dev/null | awk '/inet /{print $2}')" ]; then
+      echo "  No address yet, asking again..."
+      sleep 2
+      get_address
+    fi
 
 else
     echo "== 2/6  Choose the WiFi to extend"
@@ -609,6 +1039,13 @@ UP_IP=${A%/*}
 UP_PFX=${A#*/}
 echo "  Address on the uplink: $UP_IP/$UP_PFX"
 
+if [ "$MODE" = finish ] && [ -z "$A" ]; then
+  finish_fail "no dhcp address"
+fi
+if [ "$MODE" = reconnect_num ] && [ -z "$A" ]; then
+  finish_fail "Reconnect failed: no DHCP address"
+fi
+
 echo
 echo "== 3/6  Checking the connection"
 INTERNET=yes
@@ -626,15 +1063,19 @@ else
   echo "  OK: gateway and internet work."
 fi
 
-LAN=""
-for cand in 192.168.50 192.168.1 192.168.77 172.16.50 10.77.77; do
-  subnet_busy "$cand" || { LAN=$cand; break; }
-done
+LAN=$(pick_lan)
 if [ -z "$LAN" ]; then
+  if [ "$MODE" = finish ]; then
+    finish_fail "no free subnet" "ERROR: could not find a free subnet for the extender."
+  fi
+  if [ "$MODE" = reconnect_num ]; then
+    finish_fail "Reconnect failed: no free subnet" "ERROR: could not find a free subnet for the extender."
+  fi
   echo "ERROR: could not find a free subnet for the extender."
   exit 1
 fi
 echo "  The extender will use $LAN.0/24."
+log_event "lan=$LAN.0/24"
 
 echo
 echo "== 4/6  WiFi names and channel selection"
@@ -721,11 +1162,23 @@ else
   echo "  2.4GHz AP (wl0.1): off."
 fi
 
-brctl addbr br0
+brctl addbr br0 || {
+  if [ "$MODE" = finish ]; then finish_fail "brctl addbr br0"; fi
+  echo "ERROR: brctl addbr br0 failed."
+  exit 1
+}
 ifconfig wl1 up
-brctl addif br0 wl1
+brctl addif br0 wl1 || {
+  if [ "$MODE" = finish ]; then finish_fail "brctl addif br0 wl1"; fi
+  echo "ERROR: brctl addif br0 wl1 failed."
+  exit 1
+}
 ifconfig wl0.1 up
-brctl addif br0 wl0.1
+brctl addif br0 wl0.1 || {
+  if [ "$MODE" = finish ]; then finish_fail "brctl addif br0 wl0.1"; fi
+  echo "ERROR: brctl addif br0 wl0.1 failed."
+  exit 1
+}
 ifconfig lan0 up 2>/dev/null
 ifconfig lan1 up 2>/dev/null
 ifconfig lan2 up 2>/dev/null
@@ -734,11 +1187,18 @@ brctl addif br0 lan0 2>/dev/null
 brctl addif br0 lan1 2>/dev/null
 brctl addif br0 lan2 2>/dev/null
 brctl addif br0 lan3 2>/dev/null
-ifconfig br0 $LAN.1 netmask 255.255.255.0 up
+ifconfig br0 $LAN.1 netmask 255.255.255.0 up || {
+  if [ "$MODE" = finish ]; then finish_fail "ifconfig br0 $LAN.1 netmask 255.255.255.0 up"; fi
+  echo "ERROR: could not address br0 at $LAN.1."
+  exit 1
+}
 printf 'start %s.100\nend %s.200\ninterface br0\nlease_file /tmp/udhcpd.leases\noption subnet 255.255.255.0\noption router %s.1\noption dns 1.1.1.1 8.8.8.8\n' "$LAN" "$LAN" "$LAN" > /tmp/udhcpd.conf
 touch /tmp/udhcpd.leases
 udhcpd /tmp/udhcpd.conf
 if ! ps | grep -q '[u]dhcpd'; then
+  if [ "$MODE" = finish ]; then
+    finish_fail "udhcpd did not start" "ERROR: the address server (udhcpd) did not start. Devices cannot join."
+  fi
   echo "ERROR: the address server (udhcpd) did not start. Devices cannot join."
   exit 1
 fi
@@ -749,14 +1209,14 @@ if [ -n "$WPA_2G" ]; then
 interface=wl0.1
 driver=nl80211
 hw_mode=g
-channel=6
+channel=$(uplink_channel)
 ssid=$SSID_2G
 wpa=2
 wpa_pairwise=CCMP
 rsn_pairwise=CCMP
 wpa_passphrase=$WPA_2G
 auth_algs=1
-country_code=US
+country_code=$CC
 ctrl_interface=/var/run/hostapd
 HOSTAPD_EOF
   setsid hostapd /var/hostapd-wl0.1.conf > /tmp/hostapd-wl0.1.log 2>&1 &
@@ -776,6 +1236,22 @@ iptables -A FORWARD -i br0 -o wl0 -j ACCEPT
 iptables -A FORWARD -i wl0 -o br0 -m state --state RELATED,ESTABLISHED -j ACCEPT
 
 SHOWCH=$(wl -i wl1 status | sed -n 's/.*Primary channel: *\([0-9]*\).*/\1/p')
+
+if [ "$MODE" = finish ]; then
+  # httpd is bound to the old br0 address; rebind it after a LAN move.
+  sh "$TOOLS_DIR/web/start.sh" || finish_fail "web/start.sh" "ERROR: could not restart the page on $LAN.1."
+  write_setup_state ok "$LAN.1" "$JOIN_REASON"
+  rm -f "$SETUP_MARKER"
+elif [ "$MODE" = reconnect_num ]; then
+  # Same rebind: a -r onto a different subnet moves br0 out from under httpd.
+  sh "$TOOLS_DIR/web/start.sh" || echo "WARNING: could not restart the page on $LAN.1."
+fi
+
+# Watch the uplink from here on; it rebuilds once if the connection returns.
+watch_start
+
+log_event "ready ip=$UP_IP gw=${GW:-none} lan=$LAN.0/24 inet=$INTERNET"
+
 echo
 echo "================================================"
 echo " READY"

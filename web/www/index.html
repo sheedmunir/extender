@@ -69,6 +69,7 @@
   .acc-arrow{display:inline-flex;align-items:center;color:var(--muted);transition:transform .15s}
   .acc-toggle[aria-expanded="true"] .acc-arrow{transform:rotate(180deg)}
   .muted{color:var(--muted);font-size:var(--fs-sm);margin:var(--sp-2) 0 0;line-height:1.5}
+  .setup-banner{background:var(--card);border:1px solid var(--accent);border-radius:var(--r-sm);padding:var(--sp-3);margin:0 0 var(--sp-4);color:var(--fg);font-size:var(--fs-md)}
   table{width:100%;border-collapse:collapse}
   td{padding:10px var(--sp-2);border-bottom:1px solid var(--line);font-size:var(--fs-md);vertical-align:middle;word-break:break-word}
   tr:last-child td{border-bottom:none}
@@ -236,6 +237,7 @@
       </nav>
 
       <section id="panelDashboard" role="tabpanel" aria-labelledby="tabDashboard">
+        <p id="setupBanner" class="setup-banner hidden" role="status" aria-live="polite"></p>
         <div class="card">
           <div class="head">
             <h2>Status</h2>
@@ -323,7 +325,7 @@
                 </div>
                 <p class="field-msg" id="msgAp2g"></p>
               </div>
-              <div class="field">
+              <div class="field" id="ap5gCard">
                 <div class="field-row">
                   <span class="switch-label">5GHz AP (wl1)</span>
                   <label class="switch">
@@ -418,6 +420,8 @@
   var err=document.getElementById('loginError');
   var box=document.getElementById('box');
   var line=document.getElementById('statusLine');
+  var setupBanner=document.getElementById('setupBanner');
+  var ap5gCard=document.getElementById('ap5gCard');
   var devicesEl=document.getElementById('devices');
   var devicesLine=document.getElementById('devicesLine');
   var devCount=document.getElementById('devCount');
@@ -458,6 +462,7 @@
   var apToggleBody=document.getElementById('apToggleBody');
   var ap2gState=false;
   var ap5gState=false;
+  var inetNow='';
 
   var signedIn=false, netsLoaded=false, pending=null, timer=null, scanning=false;
 
@@ -502,6 +507,7 @@
       showApp();
       loadDevices();
       loadCurrent();
+      setup();
       // Parse AP state from status table rows
       var m5=t.match(/5GHz AP[^<]*<\/td><td>([^()]*)\s*\((on|off)/);
       var m2=t.match(/2\.4GHz AP[^<]*<\/td><td>([^()]*)\s*\((on|off)/);
@@ -512,9 +518,10 @@
       if(inetRow){
         var cells=inetRow.getElementsByTagName('td');
         var value=cells[cells.length-1];
+        if(value) inetNow=value.textContent;
         if(value&&value.textContent==='checking'){
           fetch('cgi-bin/ping.cgi?inet=1').then(function(r){return r.ok?r.text():null;}).then(function(s){
-            if(s==='yes'||s==='no') value.textContent=s;
+            if(s==='yes'||s==='no'){ value.textContent=s; inetNow=s; }
           }).catch(function(){});
         }
       }
@@ -544,6 +551,32 @@
       });
     }).catch(function(){
       // silent: current.cgi is a bonus, not critical
+    });
+  }
+
+  function setup(){
+    return fetch('cgi-bin/setup.cgi').then(function(r){
+      if(!r.ok) return null;
+      return r.text();
+    }).then(function(t){
+      if(t===null) return;
+      var state={};
+      t.split('\n').forEach(function(line){
+        var eq=line.indexOf('=');
+        if(eq<0) return;
+        state[line.substring(0,eq)]=line.substring(eq+1);
+      });
+      // Setup mode is the marker, nothing else: no marker means no banner.
+      var isSetup=state.mode==='setup';
+      setupBanner.classList.toggle('hidden',!isSetup);
+      swAp5g.disabled=isSetup;
+      ap5gCard.classList.toggle('muted',isSetup);
+      if(!isSetup) return;
+      var msg='Setup mode — pick an uplink below.';
+      if(state.result==='failed'&&state.reason) msg+=' '+state.reason;
+      setupBanner.textContent=msg;
+    }).catch(function(){
+      // silent: setup.cgi is a bonus, like current.cgi
     });
   }
 
@@ -584,7 +617,9 @@
   function bindNets(){
     netsEl.querySelectorAll('[data-recon]').forEach(function(b){
       b.addEventListener('click',function(){
-        if(!confirm('Reconnect? This restarts extending.')) return;
+        if(!confirm(inetNow==='yes'
+          ? 'The uplink is still working. Reconnect anyway? Everything goes offline for a minute or two.'
+          : 'Reconnect? This restarts extending.')) return;
         netsLine.textContent='Reconnecting…';
         fetch('cgi-bin/reconnect.cgi',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:'action=reconnect&n='+encodeURIComponent(b.getAttribute('data-recon'))})
         .then(function(r){if(r.status===401){showLogin('Session expired. Sign in again.');return 'Session expired.';} if(!r.ok) throw new Error(r.status); return r.text();})
@@ -1126,6 +1161,7 @@
     });
   }
   probe();
+  setup();
 })();
 </script>
 

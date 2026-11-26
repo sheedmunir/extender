@@ -1,13 +1,14 @@
 #!/bin/sh
-# delete.cgi - delete saved network by number (POST action=delete&n=N).
+# reconnect.cgi - reconnect to saved network by number (background fresh extend).
 export PATH=$PATH:/fhrom/bin:/usr/sbin:/sbin:/bin
 umask 077
+SESS_DIR="${EXT_STATE_DIR:-/tmp}"
 
 COOK=$(printf '%s' "$HTTP_COOKIE" | tr ';' '\n' | sed 's/^ *//' | grep '^session=' | cut -d= -f2 | tr -d ' \r')
-SF="/tmp/ext_sess_$COOK"
+SF="$SESS_DIR/ext_sess_$COOK"
 NOW=$(date +%s)
 SEEN=$(cat "$SF" 2>/dev/null)
-case "$SEEN" in ''|*[!0-9]*) AUTH=0;; *) AGE=$((NOW-SEEN)); if [ "$AGE" -le 300 ]; then AUTH=1; printf '%s\n' "$NOW" > "$SF"; else AUTH=0; rm -f "$SF"; fi;; esac
+case "$SEEN" in ''|*[!0-9]*) AUTH=0;; *) AGE=$((NOW-SEEN)); if [ "$AGE" -le 300 ]; then AUTH=1; else AUTH=0; rm -f "$SF"; fi;; esac
 if [ "$AUTH" != "1" ]; then
   echo "Content-Type: text/plain"
   echo "Status: 401 Unauthorized"
@@ -16,21 +17,19 @@ if [ "$AUTH" != "1" ]; then
   exit 0
 fi
 
-if [ -n "$SAVED_FILE" ]; then
-  SAVED="$SAVED_FILE"
-else
-  SAVED="/fhconf/mytools/passwords"
-fi
+# Saved file + extender path (test overrides)
+if [ -n "$SAVED_FILE" ]; then SAVED="$SAVED_FILE"; else SAVED="/fhconf/mytools/passwords"; fi
+if [ -n "$RECONNECT_EXTENDER" ]; then EXT="$RECONNECT_EXTENDER"; else EXT="/fhconf/mytools/extender.sh"; fi
 
 BODY=$(cat)
 ACT=$(printf '%s' "$BODY" | tr '&' '\n' | grep '^action=' | head -n1 | cut -d= -f2-)
 N=$(printf '%s' "$BODY" | tr '&' '\n' | grep '^n=' | head -n1 | cut -d= -f2-)
 
 echo "Content-Type: text/plain"
-if [ "$ACT" != "delete" ]; then
+if [ "$ACT" != "reconnect" ]; then
   echo "Status: 400 Bad Request"
   echo ""
-  echo "action=delete required."
+  echo "action=reconnect required."
   exit 0
 fi
 case "$N" in ''|*[!0-9]*)
@@ -53,10 +52,11 @@ if [ "$N" -lt 1 ] || [ "$N" -gt "$TOTAL" ]; then
   echo "No saved network number $N."
   exit 0
 fi
-DEL_SSID=$(awk -F'|' -v n="$N" 'NR==n{print $1}' "$SAVED")
-awk -v n="$N" 'NR!=n' "$SAVED" > "${SAVED}.tmp"
-mv "${SAVED}.tmp" "$SAVED"
-chmod 600 "$SAVED" 2>/dev/null
+SSID=$(awk -F'|' -v n="$N" 'NR==n{print $1}' "$SAVED")
+
+# Start fresh extend in background so the HTTP reply is immediate.
+# Extender will rebuild uplink/APs/NAT; web restarts after (start.sh flow).
+nohup sh "$EXT" -r "$N" > /tmp/reconnect.log 2>&1 &
 echo "Status: 200 OK"
 echo ""
-echo "Deleted $DEL_SSID."
+echo "Reconnect started to $SSID."

@@ -3,12 +3,13 @@
 # Reuses the verified extender.sh -r <N> path so there is one connect flow.
 export PATH=$PATH:/fhrom/bin:/usr/sbin:/sbin:/bin
 umask 077
+SESS_DIR="${EXT_STATE_DIR:-/tmp}"
 
 COOK=$(printf '%s' "$HTTP_COOKIE" | tr ';' '\n' | sed 's/^ *//' | grep '^session=' | cut -d= -f2 | tr -d ' \r')
-SF="/tmp/ext_sess_$COOK"
+SF="$SESS_DIR/ext_sess_$COOK"
 NOW=$(date +%s)
 SEEN=$(cat "$SF" 2>/dev/null)
-case "$SEEN" in ''|*[!0-9]*) AUTH=0;; *) AGE=$((NOW-SEEN)); if [ "$AGE" -le 300 ]; then AUTH=1; printf '%s\n' "$NOW" > "$SF"; else AUTH=0; rm -f "$SF"; fi;; esac
+case "$SEEN" in ''|*[!0-9]*) AUTH=0;; *) AGE=$((NOW-SEEN)); if [ "$AGE" -le 300 ]; then AUTH=1; else AUTH=0; rm -f "$SF"; fi;; esac
 if [ "$AUTH" != "1" ]; then
   echo "Content-Type: text/plain"
   echo "Status: 401 Unauthorized"
@@ -57,6 +58,15 @@ printf '%s|%s|%s\n' "$SSID" "$SEC" "$PASS" >> "$SAVED.tmp"
 mv "$SAVED.tmp" "$SAVED"
 N=$(awk -F'|' -v s="$SSID" '$1 == s {print NR; exit}' "$SAVED")
 case "$N" in ''|*[!0-9]*) bad "Could not save the network.";; esac
+
+STATE_DIR="${EXT_STATE_DIR:-/tmp}"
+if [ -f "$STATE_DIR/ext_setup_mode" ]; then
+  nohup sh "$EXT" --finish "$N" > /tmp/connect.log 2>&1 &
+  echo "Status: 200 OK"
+  echo ""
+  echo "Saved $SSID. Finishing setup — rejoin in about 20 seconds. (network $N)"
+  exit 0
+fi
 
 nohup sh "$EXT" -r "$N" > /tmp/connect.log 2>&1 &
 echo "Status: 200 OK"
